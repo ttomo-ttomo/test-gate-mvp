@@ -9,7 +9,7 @@
 | [WORKFLOW.md](WORKFLOW.md) | 5工程の手順・完了条件・結果の記録様式（**手順の正本**） |
 | [PROMPTS.md](PROMPTS.md) | Claude Code に1工程ずつ渡すプロンプト |
 
-まず WORKFLOW.md を読み、実施時に PROMPTS.md を使う。工程表と手順はここに書かない。
+まず WORKFLOW.md を読み、実施時に PROMPTS.md を使う。リスクに応じて、任意工程としてメタモルフィック（[04-metamorphic/](../04-metamorphic/README.md)）とFuzz（[05-fuzz/](../05-fuzz/README.md)）も使える。工程表と手順はここに書かない。
 
 ## 優先順位の考え方
 
