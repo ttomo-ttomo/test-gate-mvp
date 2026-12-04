@@ -1,4 +1,5 @@
 """Standard-library regression checks for the metamorphic-relation runner."""
+import ast
 import importlib.util
 import io
 import random
@@ -72,14 +73,14 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("| MR-DEMO-04 | approved | FAIL |", other[1])
 
     def test_counterexample_is_minimized(self):
-        demo = sys.modules.setdefault("demo_spec_under_test", self._load_demo())
+        demo = self._load_demo()
         relation = next(r for r in demo.RELATIONS if r.id == "MR-DEMO-04")
         status, _, lines = mr.execute(relation, 200, "1")
         self.assertEqual(status, "FAIL")
         text = "\n".join(lines)
         self.assertIn("joined=[]", text)  # one item, page size 2: the smallest failing shape
         items = text.split("items=")[1].split(" size=")[0]
-        self.assertEqual(len(eval(items)), 1)
+        self.assertEqual(len(ast.literal_eval(items)), 1)
 
     def _load_demo(self):
         spec = importlib.util.spec_from_file_location("demo_spec_under_test", DEMO_SPEC)
@@ -123,6 +124,38 @@ class RunnerTests(unittest.TestCase):
         self.write_table("| MR-GHOST | x | y | 仕様 | approved |\n")
         _, out, _ = self.execute("--only", "MR-OK")
         self.assertIn("| MR-GHOST | approved | UNIMPLEMENTED |", out)
+
+    def test_only_does_not_report_other_implemented_relations_as_missing(self):
+        code, out, _ = self.execute("--only", "MR-DEMO-02", "--strict", spec=DEMO_SPEC, table=DEMO_TABLE)
+        self.assertEqual(code, 0)
+        self.assertNotIn("UNIMPLEMENTED", out)
+
+    def test_assert_inside_subject_is_error_not_relation_violation(self):
+        self.spec.write_text(SPEC_TEXT + (
+            "def guarded(xs):\n    assert len(xs) < 3, 'internal precondition'\n    return sum(xs)\n"
+            "RELATIONS.append(from_transform('MR-GUARD', guarded, gen, lambda x, rng: x[::-1], lambda a, b: a == b))\n"),
+            encoding="utf-8")
+        self.write_table("| MR-GUARD | x | y | 仕様 | approved |\n")
+        code, out, _ = self.execute("--only", "MR-GUARD")
+        self.assertEqual(code, 1)
+        self.assertIn("| MR-GUARD | approved | ERROR |", out)
+        self.assertIn("internal precondition", out)
+
+    def test_message_with_lone_surrogate_is_still_reported(self):
+        self.spec.write_text(
+            "from mr import Relation\n"
+            "def check(x, rng):\n    assert False, 'bad input: ' + x\n"
+            "RELATIONS = [Relation('MR-SUR', lambda rng: 'a\\ud800', check)]\n", encoding="utf-8")
+        self.write_table("| MR-SUR | x | y | 仕様 | approved |\n")
+        code, out, _ = self.execute()
+        self.assertEqual(code, 1)
+        self.assertIn("bad input: \\ud800", out)  # minimized: the "a" is dropped
+
+    def test_malformed_relation_objects_are_input_errors(self):
+        self.write_table()
+        for body in ("RELATIONS = [object()]\n", "RELATIONS = []\ndef relations():\n    raise KeyError('x')\n"):
+            self.spec.write_text(body, encoding="utf-8")
+            self.assertEqual(self.execute()[0], 2, body)
 
     def test_approved_without_basis_is_input_error(self):
         self.write_table("| MR-OK | 合計 | 並べ替えても同じ | - | approved |\n")

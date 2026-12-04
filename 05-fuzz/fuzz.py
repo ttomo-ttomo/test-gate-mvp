@@ -26,25 +26,26 @@ from pathlib import Path
 
 SHRINK_BUDGET = 2000
 MAX_LEN = 20000
+MAX_LENGTH_BOUNDARY = 1_000_000  # --boundary for text/bytes is a length
 
 CHAR_CLASSES = {
     "ascii": [chr(i) for i in range(32, 127)],
     "alnum": list("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
-    "space": list(" \t\n\r\x0b\x0c 　​"),
+    "space": list(" \t\n\r\x0b\x0c\u00a0\u3000\u200b"),
     "control": [chr(i) for i in range(0, 32)] + ["\x7f", "\x85"],
     "latin": list("éèüñßøåçÀİı"),
     "cjk": list("日本語漢字ひらがなカタカナ한글"),
-    "combining": ["́", "̈", "‍", "️", "é"],
-    "bidi": list("אבגدهو") + ["‮", "‭", "⁦"],
+    "combining": ["\u0301", "\u0308", "\u200d", "\ufe0f", "e\u0301"],
+    "bidi": list("אבגدهو") + ["\u202e", "\u202d", "\u2066"],
     "digits": list("²³①٣०０１９Ⅻ½"),
     "astral": list("😀🎉👍🔥🙏🚀𠮷𝒳"),
-    "zwj": ["👨‍👩‍👧‍👦", "🇯🇵", "👍🏽", "🏳️‍🌈"],
+    "zwj": ["👨\u200d👩\u200d👧\u200d👦", "🇯🇵", "👍🏽", "🏳\ufe0f\u200d🌈"],
     "surrogate": ["\ud800", "\udfff"],
 }
 INTERESTING_TEXT = [
     "", " ", "\x00", "\n", "\r\n", "\x1b[31m", "'", '"', "\\", "' OR '1'='1", "<script>alert(1)</script>",
     "../../etc/passwd", "%s%n", "{}", "{0}", "${x}", "null", "None", "NaN", "-0", "0", "-1", "1e999", "²", "٣",
-    "０１", "é", "é", "İ", "​", "‮", "﻿", "😀", "\ud800", "日本語", "　",
+    "０１", "é", "e\u0301", "İ", "\u200b", "\u202e", "\ufeff", "😀", "\ud800", "日本語", "\u3000",
 ]
 INTERESTING_BYTES = [b"", b"\x00", b"\xff", b"\xef\xbb\xbf", b"\xc3\x28", b"\xed\xa0\x80", b"\xf0\x9f\x98",
                      b"%s%n", b"\r\n", b"' OR 1=1--"]
@@ -101,6 +102,11 @@ def gen_ints(rng, boundaries):
 
 # ------------------------------------------------------------------ mutation
 
+def cap(boundaries):
+    """Longest input a mutation may produce: never cut below a boundary length."""
+    return max(MAX_LEN, max(boundaries, default=0) + 1)
+
+
 def mutate_seq(rng, x, fresh, unit):
     """Shared edit operators for str (unit=str), bytes and list."""
     x = list(x)
@@ -133,11 +139,11 @@ KINDS = {
         gen_text,
         lambda rng, x, b: mutate_seq(
             rng, x, lambda: rng.choice(rng.choice([CHAR_CLASSES["alnum"], CHAR_CLASSES["ascii"], INTERESTING_TEXT, CHAR_CLASSES["astral"]])) or "\x00",
-            "".join)[:MAX_LEN],
+            "".join)[:cap(b)],
     ),
     "bytes": (
         gen_bytes,
-        lambda rng, x, b: mutate_seq(rng, x, lambda: rng.randrange(256), bytes)[:MAX_LEN],
+        lambda rng, x, b: mutate_seq(rng, x, lambda: rng.randrange(256), bytes)[:cap(b)],
     ),
     "int": (gen_int, lambda rng, x, b: mutate_int(rng, x)),
     "ints": (
@@ -183,13 +189,19 @@ def minimize(x, still_fails):
 class ArcCoverage:
     """Line-arc coverage of files under the given prefixes, via sys.settrace."""
 
-    def __init__(self, prefixes):
-        self.prefixes = tuple(prefixes)
+    def __init__(self, roots):
+        roots = [os.path.abspath(r) for r in roots]
+        self.files = {r for r in roots if os.path.isfile(r)}
+        # trailing separator: root "/app/src" must not match "/app/src2/x.py"
+        self.prefixes = tuple(os.path.join(r, "") for r in roots if r not in self.files)
         self.current = set()
+
+    def covers(self, filename):
+        return filename in self.files or filename.startswith(self.prefixes)
 
     def _global(self, frame, event, arg):
         filename = frame.f_code.co_filename
-        if not filename.startswith(self.prefixes):
+        if not self.covers(filename):
             return None
         last = [frame.f_code.co_firstlineno]
 
@@ -225,7 +237,7 @@ def innermost(tb):
 
 
 def evaluate(target, prop, allow, x, slow, tracer=None):
-    """Run one input. Return (signature or None, message, exception_was_allowed)."""
+    """Run one input. Return (signature or None, message)."""
     started = time.perf_counter()
     result = exc = None
     try:
@@ -293,6 +305,22 @@ def fuzz(target, prop, allow, kind, iterations, seed, boundaries, slow, tracer, 
 
 # ------------------------------------------------------------------ loading
 
+_LOADED = {}  # resolved path -> module, so --target and --property share one module
+
+
+def load_file_module(path: Path):
+    if path not in _LOADED:
+        if str(path.parent) not in sys.path:
+            sys.path.insert(0, str(path.parent))
+        name = f"_fuzz_file_{path.stem}_{hashlib.sha256(str(path).encode()).hexdigest()[:8]}"
+        module_spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(module_spec)
+        sys.modules[name] = module  # a private name: never replaces e.g. the stdlib `json`
+        module_spec.loader.exec_module(module)
+        _LOADED[path] = module
+    return _LOADED[path]
+
+
 def load_callable(spec: str, extra_paths):
     if ":" not in spec:
         raise InputError(f"対象は module:function または file.py:function の形で指定: {spec}")
@@ -305,11 +333,7 @@ def load_callable(spec: str, extra_paths):
             path = Path(where).resolve()
             if not path.is_file():
                 raise InputError(f"ファイルがありません: {path}")
-            sys.path.insert(0, str(path.parent))
-            module_spec = importlib.util.spec_from_file_location(path.stem, path)
-            module = importlib.util.module_from_spec(module_spec)
-            sys.modules[path.stem] = module
-            module_spec.loader.exec_module(module)
+            module = load_file_module(path)
         else:
             module = importlib.import_module(where)
         fn = getattr(module, name)
@@ -383,6 +407,10 @@ def main(argv=None) -> int:
         prop = load_callable(args.prop, args.path or [os.getcwd()])[0] if args.prop else None
         allow = resolve_exceptions([n.strip() for n in args.allow.split(",") if n.strip()])
         corpus = read_corpus(args.corpus, args.kind) if args.corpus else []
+        if args.kind in ("text", "bytes"):
+            for b in args.boundary:
+                if not 0 <= b <= MAX_LENGTH_BOUNDARY:
+                    raise InputError(f"--kind {args.kind} の --boundary は長さなので 0〜{MAX_LENGTH_BOUNDARY}: {b}")
         if args.replay:
             data = json.loads(args.replay.read_text(encoding="utf-8"))
             x = decode_input(data["kind"], data["input"])
@@ -394,7 +422,7 @@ def main(argv=None) -> int:
             roots = args.cover_root or ([os.path.dirname(os.path.abspath(target_file))] if target_file else [])
             if not roots:
                 raise InputError("--coverage には --cover-root が必要")
-            tracer = ArcCoverage([os.path.abspath(r) for r in roots])
+            tracer = ArcCoverage(roots)
         findings = fuzz(target, prop, allow, args.kind, args.iterations, args.seed,
                         args.boundary, args.slow, tracer, corpus)
         if args.save_dir and findings:

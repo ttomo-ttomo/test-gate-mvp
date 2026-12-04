@@ -32,6 +32,10 @@ class InputError(Exception):
     pass
 
 
+class SubjectAssertion(RuntimeError):
+    """The subject's own `assert` failed. Reported as ERROR, never as a relation violation."""
+
+
 @dataclass(frozen=True)
 class Relation:
     """One metamorphic relation implemented in code.
@@ -56,9 +60,15 @@ def from_transform(id, subject, generate, transform, relate, shrink=None) -> Rel
     relate(source_output, follow_up_output) -> True when the relation holds
     """
 
+    def call(value):
+        try:
+            return subject(value)
+        except AssertionError as exc:
+            raise SubjectAssertion(f"対象関数内の assert が失敗: {exc}") from exc
+
     def check(x, rng):
         follow_up = transform(x, rng)
-        source_out, follow_out = subject(x), subject(follow_up)
+        source_out, follow_out = call(x), call(follow_up)
         if not relate(source_out, follow_out):
             raise AssertionError(
                 f"source output={source_out!r}\nfollow-up input={follow_up!r}\nfollow-up output={follow_out!r}")
@@ -90,7 +100,7 @@ def shrink_candidates(x) -> Iterable[Any]:
 
 
 def minimize(relation: Relation, x, check_seed: str):
-    shrink = relation.shrink or shrink_candidates
+    shrink = getattr(relation, "shrink", None) or shrink_candidates
     tries = 0
     progress = True
     while progress and tries < SHRINK_BUDGET:
@@ -107,6 +117,11 @@ def minimize(relation: Relation, x, check_seed: str):
             except Exception:
                 continue  # a different kind of failure; do not mix it into this one
     return x
+
+
+def safe(text: str) -> str:
+    """Make text printable even when a message echoes a lone surrogate from the input."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def short(value, limit=300) -> str:
@@ -182,12 +197,15 @@ def load_relations(spec_path: Path, extra_paths: list) -> list:
         spec.loader.exec_module(module)
     except Exception as exc:
         raise InputError(f"関係定義を読み込めない: {type(exc).__name__}: {exc}") from exc
-    relations = list(module.relations() if hasattr(module, "relations") else getattr(module, "RELATIONS", []))
+    try:
+        relations = list(module.relations() if hasattr(module, "relations") else getattr(module, "RELATIONS", []))
+    except Exception as exc:
+        raise InputError(f"relations() が失敗: {type(exc).__name__}: {exc}") from exc
     seen = set()
     for relation in relations:
-        if not isinstance(relation, Relation) and not hasattr(relation, "check"):
-            raise InputError("RELATIONS の要素は Relation である必要がある")
-        if not ID_PATTERN.fullmatch(relation.id) or relation.id in seen:
+        if not all(hasattr(relation, name) for name in ("id", "generate", "check")):
+            raise InputError("RELATIONS の要素は Relation（id / generate / check を持つ）である必要がある")
+        if not isinstance(relation.id, str) or not ID_PATTERN.fullmatch(relation.id) or relation.id in seen:
             raise InputError(f"無効または重複した関係ID: {relation.id}")
         seen.add(relation.id)
     return relations
@@ -196,6 +214,7 @@ def load_relations(spec_path: Path, extra_paths: list) -> list:
 def run(args) -> int:
     table = read_table(args.table)
     relations = load_relations(args.spec, args.path)
+    implemented = {r.id for r in relations}  # before --only narrows the list
     if args.only:
         relations = [r for r in relations if r.id in args.only]
         missing = set(args.only) - {r.id for r in relations}
@@ -225,12 +244,12 @@ def run(args) -> int:
         print(f"| {relation.id} | {approval} | {status} | {count} | {note} |")
         if lines:
             details.append((relation.id, status, lines))
-    for rid in sorted(set(table) - {r.id for r in relations}):
+    for rid in sorted(set(table) - implemented):
         incomplete = True
         print(f"| {rid} | {table[rid]['承認']} | UNIMPLEMENTED | 0 | 表にあるがコードにない |")
     for rid, status, lines in details:
         print(f"\n### {rid} {status}\n")
-        print("```text\n" + "\n".join(lines) + "\n```")
+        print("```text\n" + safe("\n".join(lines)) + "\n```")
     print("\nPASS は「この関係の違反が見つからなかった」だけで、個々の出力が正しい証明ではない。")
     return 1 if failed or (args.strict and incomplete) else 0
 

@@ -66,7 +66,7 @@ class FuzzTests(unittest.TestCase):
         self.assertEqual(snapshot(), snapshot())
 
     def test_coverage_guidance_reaches_what_blind_generation_cannot(self):
-        here = str(Path(__file__).resolve())
+        here = str(Path(__file__).resolve().parent)
         self.assertEqual(run(staged, iterations=30000), {})
         findings = run(staged, iterations=30000, tracer=fz.ArcCoverage([here]))
         self.assertEqual(list(findings), [f"EXC RuntimeError@test_fuzz.py:{staged.__code__.co_firstlineno + 6}"])
@@ -84,6 +84,17 @@ class FuzzTests(unittest.TestCase):
         for kind in ("bytes", "int", "ints"):
             self.assertEqual(run(lambda x: x, kind=kind, iterations=300, boundaries=[10]), {})
         self.assertIn("EXC UnicodeDecodeError", next(iter(run(lambda b: b.decode("utf-8"), kind="bytes"))))
+
+    def test_coverage_root_matches_whole_directory_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "src"
+            root.mkdir()
+            tracer = fz.ArcCoverage([str(root)])
+            self.assertTrue(tracer.covers(str(root / "a.py")))
+            self.assertFalse(tracer.covers(str(root) + "2/a.py"))
+            single = root / "one.py"
+            single.write_text("", encoding="utf-8")
+            self.assertTrue(fz.ArcCoverage([str(single)]).covers(str(single)))
 
     def test_safe_prints_lone_surrogates(self):
         self.assertEqual(fz.safe("a\ud800"), "a\\ud800")
@@ -134,12 +145,52 @@ class CliTests(unittest.TestCase):
             saved[0].write_text(json.dumps({"kind": "text", "input": "12"}), encoding="utf-8")
             self.assertEqual(self.execute("--target", f"{DEMO}:parse_age", "--replay", str(saved[0]))[0], 0)
 
+    def test_target_and_property_from_one_file_share_the_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "json.py"  # also must not replace the stdlib json module
+            source.write_text(
+                "calls = []\n"
+                "def target(s):\n    calls.append(s)\n    return len(calls)\n"
+                "def prop(x, result, exc):\n    assert result == len(calls)\n", encoding="utf-8")
+            code, out, _ = self.execute("--target", f"{source}:target", "--property", f"{source}:prop",
+                                        "--iterations", "20")
+            self.assertEqual((code, "不具合は見つからなかった" in out), (0, True))
+            import json as stdlib_json
+            self.assertIs(sys.modules["json"], stdlib_json)
+
+    def test_huge_length_boundary_is_input_error(self):
+        code, _, err = self.execute("--target", f"{DEMO}:parse_age", "--boundary", "3000000000")
+        self.assertEqual(code, 2)
+        self.assertIn("--boundary", err)
+        code, _, _ = self.execute("--target", f"{DEMO}:parse_age", "--kind", "int",
+                                  "--boundary", "3000000000", "--iterations", "50")
+        self.assertNotEqual(code, 2)  # for --kind int the boundary is a value, not a length
+
+    def test_mutation_keeps_boundary_sized_inputs(self):
+        import random
+        _, mutate = fz.KINDS["text"]
+        rng = random.Random(1)
+        grown = [len(mutate(rng, "a" * 50001, [50000])) for _ in range(50)]
+        self.assertGreater(max(grown), fz.MAX_LEN)
+
     def test_corpus_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "seed1").write_text("12", encoding="utf-8")
             self.assertEqual(self.execute("--target", f"{DEMO}:parse_age", "--corpus", tmp, "--iterations", "50")[0], 1)
             self.assertEqual(self.execute("--target", f"{DEMO}:parse_age", "--corpus", tmp + "/missing")[0], 2)
             self.assertEqual(self.execute("--target", f"{DEMO}:parse_age", "--corpus", tmp, "--kind", "int")[0], 2)
+
+
+
+class SourceHygieneTests(unittest.TestCase):
+    def test_no_invisible_or_bidi_characters_in_python_sources(self):
+        # They hide what a reviewer reads (GitHub warns on them). Write \\uXXXX escapes instead.
+        import unicodedata
+        for path in sorted(BASE.parent.glob("0*/**/*.py")):
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                hidden = [f"U+{ord(c):04X}" for c in line
+                          if c != " " and unicodedata.category(c) in ("Cf", "Mn", "Zs")]
+                self.assertEqual(hidden, [], f"{path.relative_to(BASE.parent)}:{number}")
 
 
 if __name__ == "__main__":
